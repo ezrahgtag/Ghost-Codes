@@ -12,7 +12,7 @@ namespace GhostHopper
         private readonly string[] codes =
         {
             "GHOST", "SPIDER", "PBBV", "BEES", "DAISY09", "DAISY",
-            "J3VU", "RUN", "ELLIOT", "BANSHEE"
+            "J3VU", "RUN", "BANSHEE"
         };
 
         private float held;
