@@ -27,6 +27,7 @@ namespace GhostHopper
         private bool sticks, leftStick, rightStick;
         private object wrist, wristText;
         private bool wristBroken;
+        private string wristPlace = "not ready";
         private float offShown;
 
         // ---------- Joysticks ----------
@@ -116,11 +117,31 @@ namespace GhostHopper
             wrist.GetType().GetMethod("SetActive").Invoke(wrist, new object[] { show });
             if (!show) return;
 
-            // Float just above the hand, turned to face your eyes
-            object handPos = Get(hand, "position");
+            // The game's Hunt mode watch sits on the left wrist, so use its spot (it works while hidden)
+            object spot;
+            try
+            {
+                spot = Get(Get(Get(Get(tagger, "offlineVRRig"), "huntComputer"), "transform"), "position");
+                wristPlace = "on wrist";
+            }
+            catch
+            {
+                spot = Get(hand, "position");
+                wristPlace = "by hand";
+            }
+
+            // Lift it a little toward your eyes so your arm doesn't cover it
             object eyePos = Get(Get(camera, "transform"), "position");
-            float x = (float)Get(handPos, "x"), y = (float)Get(handPos, "y") + 0.11f, z = (float)Get(handPos, "z");
-            object away = Vector3(x - (float)Get(eyePos, "x"), y - (float)Get(eyePos, "y"), z - (float)Get(eyePos, "z"));
+            float x = (float)Get(spot, "x"), y = (float)Get(spot, "y"), z = (float)Get(spot, "z");
+            float ex = (float)Get(eyePos, "x"), ey = (float)Get(eyePos, "y"), ez = (float)Get(eyePos, "z");
+            float far = (float)Math.Sqrt((ex - x) * (ex - x) + (ey - y) * (ey - y) + (ez - z) * (ez - z));
+            if (far > 0.05f)
+            {
+                x += (ex - x) / far * 0.05f;
+                y += (ey - y) / far * 0.05f;
+                z += (ez - z) / far * 0.05f;
+            }
+            object away = Vector3(x - ex, y - ey, z - ez);
             object transform = Get(wrist, "transform");
             Set(transform, "position", Vector3(x, y, z));
             Set(transform, "rotation", FindType("UnityEngine.Quaternion")
@@ -156,18 +177,18 @@ namespace GhostHopper
             Set(paint, "color", new Color(0.05f, 0.05f, 0.09f, 0.92f));
             object backTransform = Get(back, "transform");
             Parent(backTransform, rootTransform);
-            Set(backTransform, "localScale", Vector3(0.17f, 0.085f, 0.001f));
+            Set(backTransform, "localScale", Vector3(0.115f, 0.07f, 0.001f));
             Set(backTransform, "localPosition", Vector3(0f, 0f, 0f));
 
             // Text
             object label = Activator.CreateInstance(go, new object[] { "GhostHopperText" });
             wristText = Component(label, "AddComponent", textType);
             if (sample != null) Set(wristText, "font", Get(sample, "font"));
-            Set(wristText, "fontSize", 0.13f);
+            Set(wristText, "fontSize", 0.085f);
             PropertyInfo align = wristText.GetType().GetProperty("alignment");
             align.SetValue(wristText, Enum.Parse(align.PropertyType, "Center"), null);
             object textTransform = Get(label, "transform");
-            Set(textTransform, "sizeDelta", Activator.CreateInstance(FindType("UnityEngine.Vector2"), 0.165f, 0.082f));
+            Set(textTransform, "sizeDelta", Activator.CreateInstance(FindType("UnityEngine.Vector2"), 0.11f, 0.066f));
             Parent(textTransform, rootTransform);
             Set(textTransform, "localPosition", Vector3(0f, 0f, -0.004f));
             wrist = root;
@@ -347,6 +368,9 @@ namespace GhostHopper
             Text(40f, 69f, 272f, error ? 40f : 18f, status, color, error ? 11 : 13, left);
             if (!error)
                 Text(40f, 90f, 272f, 16f, room == "none" ? "Not in a room" : "Room  " + room, "#8E8EA0", 11, left);
+
+            if (!error)
+                Text(180f, 90f, 132f, 16f, "wrist screen: " + wristPlace, "#66667A", 10, right);
 
             Chip(30f, "L GRIP", leftGrip);
             Chip(79.3f, "R GRIP", rightGrip);
