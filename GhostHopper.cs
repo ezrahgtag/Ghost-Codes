@@ -27,6 +27,16 @@ namespace GhostHopper
         private bool sticks, leftStick, rightStick;
         private object wrist, wristText;
         private bool wristBroken;
+        private object handBone, forearmBone;
+        private int alongArm, lift; // centimetres, changed with the buttons on the PC panel
+
+        private void Move(int along, int up)
+        {
+            alongArm += along;
+            lift += up;
+            PlayerPrefs.SetInt("GhostHopperAlong", alongArm);
+            PlayerPrefs.SetInt("GhostHopperLift", lift);
+        }
         private string wristPlace = "not ready";
         private float offShown;
 
@@ -86,7 +96,167 @@ namespace GhostHopper
             return null;
         }
 
-        // ---------- Tiny screen on your left hand ----------
+        // ---------- Stick setup: learn which inputs your controllers really send ----------
+        private readonly List<string> learned = new List<string>();
+        private readonly Dictionary<string, float> seen = new Dictionary<string, float>();
+        private readonly List<string> resting = new List<string>();
+        private int setup;       // 0 = off, 1 = let go, 2 = hold
+        private float setupTime;
+
+        private void StartSetup()
+        {
+            if (search != null) StopSearch("Stopped.");
+            setup = 1;
+            setupTime = 3f;
+            resting.Clear();
+            seen.Clear();
+        }
+
+        private static bool Wanted(string name)
+        {
+            string n = name.ToLower();
+            return !(n.Contains("grip") || n.Contains("grab") || n.Contains("trigger")
+                  || n.Contains("index") || n.Contains("touch"));
+        }
+
+        // Reads buttons and sticks from every place the game can. Keys start with L| or R|.
+        private static Dictionary<string, bool> ReadInputs(object input, List<string> only)
+        {
+            Dictionary<string, bool> now = new Dictionary<string, bool>();
+            Func<string, bool> want = k => only == null ? Wanted(k) : only.Contains(k);
+            string[] sides = { "Left", "Right" };
+
+            Try(() => // SteamVR actions
+            {
+                Type source = FindType("Valve.VR.SteamVR_Input_Sources");
+                foreach (PropertyInfo p in FindType("Valve.VR.SteamVR_Actions")
+                             .GetProperties(BindingFlags.Public | BindingFlags.Static))
+                    foreach (string side in sides)
+                    {
+                        string key = side.Substring(0, 1) + "|steam:" + p.Name;
+                        if (!want(key)) continue;
+                        Try(() =>
+                        {
+                            object action = p.GetValue(null, null);
+                            object hand = Enum.Parse(source, side + "Hand");
+                            MethodInfo button = action.GetType().GetMethod("GetState", new[] { source });
+                            MethodInfo axis = action.GetType().GetMethod("GetAxis", new[] { source });
+                            if (button != null && button.ReturnType == typeof(bool))
+                                now[key] = (bool)button.Invoke(action, new[] { hand })
+                                    || (p.Name.Contains(side) && (bool)button.Invoke(action, new[] { Enum.Parse(source, "Any") }));
+                            else if (axis != null && axis.ReturnType.Name == "Vector2")
+                                now[key] = Pulled(axis.Invoke(action, new[] { hand }));
+                            return true;
+                        });
+                    }
+                return true;
+            });
+
+            Try(() => // the game's own input fields
+            {
+                foreach (FieldInfo f in input.GetType().GetFields(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    string lower = f.Name.ToLower();
+                    if (!lower.StartsWith("left") && !lower.StartsWith("right")) continue;
+                    string key = (lower.StartsWith("left") ? "L|" : "R|") + "game:" + f.Name;
+                    if (!want(key)) continue;
+                    if (f.FieldType == typeof(bool)) now[key] = (bool)f.GetValue(input);
+                    else if (f.FieldType.Name == "Vector2") now[key] = Pulled(f.GetValue(input));
+                }
+                return true;
+            });
+
+            foreach (string side in sides) // Unity XR devices
+                Try(() =>
+                {
+                    MethodInfo get = FindType("UnityEngine.XR.InputDevices").GetMethod("GetDeviceAtXRNode");
+                    object device = get.Invoke(null, new[] {
+                        Enum.ToObject(get.GetParameters()[0].ParameterType, side == "Left" ? 4 : 5) });
+                    Type usages = FindType("UnityEngine.XR.CommonUsages");
+                    foreach (string usage in new[] { "primary2DAxisClick", "secondary2DAxisClick", "primaryButton",
+                                                     "secondaryButton", "primary2DAxis", "secondary2DAxis" })
+                    {
+                        string key = side.Substring(0, 1) + "|xr:" + usage;
+                        if (!want(key)) continue;
+                        Try(() =>
+                        {
+                            object wanted = usages.GetField(usage).GetValue(null);
+                            foreach (MethodInfo m in device.GetType().GetMethods())
+                            {
+                                ParameterInfo[] ps = m.GetParameters();
+                                if (m.Name != "TryGetFeatureValue" || ps.Length != 2
+                                    || ps[0].ParameterType != wanted.GetType()) continue;
+                                object[] args = { wanted, null };
+                                if ((bool)m.Invoke(device, args))
+                                    now[key] = args[1] is bool ? (bool)args[1] : Pulled(args[1]);
+                            }
+                            return true;
+                        });
+                    }
+                    return true;
+                });
+            return now;
+        }
+
+        private bool LearnedDown(Dictionary<string, bool> now, string side)
+        {
+            foreach (var pair in now)
+                if (pair.Value && pair.Key.StartsWith(side)) return true;
+            return false;
+        }
+
+        private void RunSetup(object input)
+        {
+            setupTime -= Time.deltaTime;
+            int left = (int)Math.Ceiling(setupTime);
+            Dictionary<string, bool> now = ReadInputs(input, null);
+            if (setup == 1)
+            {
+                Say("Let go of both sticks... " + left, "#FFD75E");
+                foreach (var pair in now)
+                    if (pair.Value && !resting.Contains(pair.Key)) resting.Add(pair.Key);
+                if (setupTime <= 0f) { setup = 2; setupTime = 5f; Buzz(); }
+                return;
+            }
+
+            Say("Now hold BOTH sticks down! " + left, "#5CFF9A");
+            foreach (var pair in now)
+            {
+                if (!pair.Value || resting.Contains(pair.Key)) continue;
+                float time;
+                seen.TryGetValue(pair.Key, out time);
+                seen[pair.Key] = time + Time.deltaTime;
+            }
+            if (setupTime > 0f) return;
+
+            setup = 0;
+            offWait = true;
+            bool gotLeft = false, gotRight = false;
+            List<string> found = new List<string>();
+            foreach (var pair in seen)
+            {
+                if (pair.Value < 1f) continue;
+                found.Add(pair.Key);
+                if (pair.Key.StartsWith("L|")) gotLeft = true;
+                else gotRight = true;
+            }
+            Logger.LogInfo("Stick setup saw: " + string.Join(", ", found.ToArray()));
+            if (gotLeft && gotRight)
+            {
+                learned.Clear();
+                learned.AddRange(found);
+                PlayerPrefs.SetString("GhostHopperSticks", string.Join(";", found.ToArray()));
+                Say("Sticks saved! Hold them to turn off.", "#5CFF9A");
+            }
+            else
+            {
+                string which = gotLeft ? "Only saw the left one." : gotRight ? "Only saw the right one." : "Saw nothing.";
+                Say(which + " Set up again, holding X + A instead.", "#FF9F5C");
+            }
+            Buzz(0.5f);
+        }
+
+        // ---------- Tiny screen on your left wrist ----------
         private void LateUpdate()
         {
             if (wristBroken) return;
@@ -117,29 +287,45 @@ namespace GhostHopper
             wrist.GetType().GetMethod("SetActive").Invoke(wrist, new object[] { show });
             if (!show) return;
 
-            // The game's Hunt mode watch sits on the left wrist, so use its spot (it works while hidden)
-            object spot;
-            try
-            {
-                spot = Get(Get(Get(Get(tagger, "offlineVRRig"), "huntComputer"), "transform"), "position");
-                wristPlace = "on wrist";
-            }
-            catch
-            {
-                spot = Get(hand, "position");
-                wristPlace = "by hand";
-            }
-
-            // Lift it a little toward your eyes so your arm doesn't cover it
-            object eyePos = Get(Get(camera, "transform"), "position");
+            // Find the wrist joint on your gorilla's left arm
+            object spot = Get(hand, "position");
             float x = (float)Get(spot, "x"), y = (float)Get(spot, "y"), z = (float)Get(spot, "z");
+            wristPlace = "by hand";
+            Try(() =>
+            {
+                if (handBone == null || handBone.Equals(null) || forearmBone == null || forearmBone.Equals(null))
+                {
+                    object skin = Get(Get(tagger, "offlineVRRig"), "mainSkin");
+                    foreach (object bone in (Array)Get(skin, "bones"))
+                    {
+                        string name = (string)Get(bone, "name");
+                        if (name == "hand.L") handBone = bone;
+                        if (name == "forearm.L") forearmBone = bone;
+                    }
+                }
+                object h = Get(handBone, "position"), f = Get(forearmBone, "position");
+                float hx = (float)Get(h, "x"), hy = (float)Get(h, "y"), hz = (float)Get(h, "z");
+                float dx = (float)Get(f, "x") - hx, dy = (float)Get(f, "y") - hy, dz = (float)Get(f, "z") - hz;
+                float length = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                // Ignore the arm if it is nowhere near your real hand
+                float gap = Math.Abs(hx - x) + Math.Abs(hy - y) + Math.Abs(hz - z);
+                if (length < 0.001f || gap > 0.8f) return false;
+                x = hx + dx / length * alongArm / 100f;
+                y = hy + dy / length * alongArm / 100f;
+                z = hz + dz / length * alongArm / 100f;
+                wristPlace = "on wrist";
+                return true;
+            });
+
+            // Lift it off the arm, toward your eyes
+            object eyePos = Get(Get(camera, "transform"), "position");
             float ex = (float)Get(eyePos, "x"), ey = (float)Get(eyePos, "y"), ez = (float)Get(eyePos, "z");
             float far = (float)Math.Sqrt((ex - x) * (ex - x) + (ey - y) * (ey - y) + (ez - z) * (ez - z));
-            if (far > 0.05f)
+            if (far > 0.1f)
             {
-                x += (ex - x) / far * 0.05f;
-                y += (ey - y) / far * 0.05f;
-                z += (ez - z) / far * 0.05f;
+                x += (ex - x) / far * lift / 100f;
+                y += (ey - y) / far * lift / 100f;
+                z += (ez - z) / far * lift / 100f;
             }
             object away = Vector3(x - ex, y - ey, z - ez);
             object transform = Get(wrist, "transform");
@@ -265,6 +451,10 @@ namespace GhostHopper
         private void Awake()
         {
             theme = PlayerPrefs.GetInt("GhostHopperTheme", 0);
+            alongArm = PlayerPrefs.GetInt("GhostHopperAlong", 4);
+            lift = PlayerPrefs.GetInt("GhostHopperLift", 6);
+            foreach (string key in PlayerPrefs.GetString("GhostHopperSticks", "").Split(';'))
+                if (key.Length > 0) learned.Add(key);
             if (theme < 0 || theme >= themeNames.Length) theme = 0;
             foreach (MethodInfo m in typeof(GUI).GetMethods())
             {
@@ -357,7 +547,7 @@ namespace GhostHopper
                 return;
             }
 
-            Fill(16f, 16f, 320f, 274f, new Color(0.065f, 0.065f, 0.09f, 0.96f), 12f);
+            Fill(16f, 16f, 320f, 332f, new Color(0.065f, 0.065f, 0.09f, 0.96f), 12f);
             Text(30f, 28f, 200f, 22f, "<b>GHOST HOPPER</b>", "#FFFFFF", 15, left);
             Text(192f, 31f, 130f, 18f, "F1 hide  |  sticks off", "#66667A", 10, right);
             for (int i = 0; i < 29; i++)
@@ -398,6 +588,13 @@ namespace GhostHopper
             }
             if (Button(129f, 252f, 94f, 24f, "Leave room", false)) Leave();
             if (Button(228f, 252f, 94f, 24f, "Turn off", false)) Toggle();
+
+            if (Button(30f, 282f, 292f, 26f, "Set up joysticks", learned.Count == 0)) StartSetup();
+            // Move the wrist screen until it sits right
+            if (Button(30f, 312f, 70f, 24f, "To elbow", false)) Move(2, 0);
+            if (Button(104f, 312f, 70f, 24f, "To hand", false)) Move(-2, 0);
+            if (Button(178f, 312f, 70f, 24f, "Higher", false)) Move(0, 1);
+            if (Button(252f, 312f, 70f, 24f, "Lower", false)) Move(0, -1);
         }
 
         private void Leave()
@@ -487,8 +684,10 @@ namespace GhostHopper
             room = InRoom() ? RoomName() : "none";
 
             // Hold both joysticks down for 1 second to turn everything off or on
-            leftStick = StickDown(input, "Left");
-            rightStick = StickDown(input, "Right");
+            if (setup != 0) { RunSetup(input); return; }
+            Dictionary<string, bool> mine = learned.Count > 0 ? ReadInputs(input, learned) : new Dictionary<string, bool>();
+            leftStick = StickDown(input, "Left") || LearnedDown(mine, "L|");
+            rightStick = StickDown(input, "Right") || LearnedDown(mine, "R|");
             sticks = leftStick && rightStick;
             if (!sticks)
             {
